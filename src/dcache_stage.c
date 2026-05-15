@@ -56,6 +56,9 @@
 #include "statistics.h"
 #include "thread.h"
 
+#include "dcache_3c.h"
+#include <stdlib.h>
+
 /**************************************************************************************/
 /* Macros */
 
@@ -85,11 +88,22 @@ static inline void dcache_miss_extra_access(Op* op, Cache* cache, Addr line_addr
 static inline Dcache_Data* dcache_fill_get_cacheline(Mem_Req* req);
 static inline void dcache_fill_process_cacheline(Mem_Req* req, Dcache_Data* data);
 
+/* CSE220 Lab3: helpers for the fully-associative victim cache. */
+static inline Flag dcache_victim_swap(Op* op, Addr line_addr, Dcache_Data** out_line);
+static inline void dcache_victim_install(Addr evicted_line_addr, Dcache_Data* evicted_data);
+
 /**************************************************************************************/
 /* External Interfaces for CMP Model */
 
 void set_dcache_stage(Dcache_Stage* new_dc) {
   dc = new_dc;
+}
+
+/* CSE220 Lab2: dump 3C classification counters at scarab exit.
+ * CWD at exit matches the per-run sim dir so the CSV lands next to
+ * memory.stat.0.csv. */
+static void dcache_3c_atexit_dump(void) {
+  dcache_3c_dump_csv("./dcache_3c.stat.0.csv");
 }
 
 void init_dcache_stage(uns8 proc_id, const char* name) {
@@ -121,7 +135,28 @@ void init_dcache_stage(uns8 proc_id, const char* name) {
     init_cache(&dc->pref_dcache, "DC_PREF_CACHE", DC_PREF_CACHE_SIZE, DC_PREF_CACHE_ASSOC, DCACHE_LINE_SIZE,
                sizeof(Dcache_Data), DCACHE_REPL);
 
+  /* CSE220 Lab3: initialize the victim cache as a small fully-associative
+   * cache (single set, assoc == DCACHE_VICTIM_CACHE_SIZE) backed by LRU
+   * replacement.  cache_size = num_lines * line_size. */
+  if (DCACHE_VICTIM_CACHE_ENABLE) {
+    ASSERT(0, DCACHE_VICTIM_CACHE_SIZE > 0);
+    init_cache(&dc->victim_cache, "DCACHE_VICTIM",
+               DCACHE_VICTIM_CACHE_SIZE * DCACHE_LINE_SIZE,
+               DCACHE_VICTIM_CACHE_SIZE, DCACHE_LINE_SIZE,
+               sizeof(Dcache_Data), REPL_TRUE_LRU);
+  }
+
   memset(dc->rand_wb_state, 0, NUM_ELEMENTS(dc->rand_wb_state));
+
+  /* CSE220 Lab2: initialize 3C classifier sized to match the configured
+   * dcache, and register a dump to run at process exit so the per-run
+   * working dir gets a dcache_3c.stat.0.csv next to memory.stat.0.csv.
+   * We only do this for proc 0 because the classifier tracks accesses
+   * across the entire (single-core) simulation. */
+  if (proc_id == 0) {
+    dcache_3c_init((uint32_t)(DCACHE_SIZE / DCACHE_LINE_SIZE), (uint32_t)DCACHE_LINE_SIZE);
+    atexit(dcache_3c_atexit_dump);
+  }
 }
 
 void reset_dcache_stage(void) {
@@ -265,6 +300,37 @@ void update_dcache_stage(Stage_Data* src_sd) {
     // if the data hits dc_pref_cache then insert to the dcache immediately
     if (DC_PREF_CACHE_ENABLE && !line) {
       line = dc_pref_cache_access(op);
+    }
+
+    /* CSE220 Lab3: on a dcache miss, probe the victim cache.  If the victim
+     * cache hits, swap the line back into the dcache (evicting whatever the
+     * dcache would otherwise replace, which gets pushed into the victim
+     * cache) and treat the access as a regular dcache hit. */
+    if (DCACHE_VICTIM_CACHE_ENABLE && !line && !PERFECT_DCACHE) {
+      Dcache_Data* victim_line = NULL;
+      if (dcache_victim_swap(op, line_addr, &victim_line)) {
+        line = victim_line;
+        STAT_EVENT(op->proc_id, DCACHE_VICTIM_HIT);
+      } else {
+        STAT_EVENT(op->proc_id, DCACHE_VICTIM_MISS);
+      }
+    }
+
+    /* CSE220 Lab2: record this dcache access in the 3C classifier.
+     *   - Only on-path, non-perfect-dcache accesses (PERFECT_DCACHE is
+     *     handled below and short-circuits the real miss path).
+     *   - Store-buffer hits count in their own bucket and are only
+     *     checked for loads on a miss.
+     *   - We treat each access as a successful insert attempt for the
+     *     classifier's bookkeeping; off-path pollution is dropped so the
+     *     classification matches the architectural miss path. */
+    if (!op->off_path && !PERFECT_DCACHE) {
+      uint8_t is_hit = (line != NULL) ? 1 : 0;
+      uint8_t sb_hit = 0;
+      if (!is_hit && op->inst_info->table_info.mem_type == MEM_LD) {
+        sb_hit = scan_stores(op->oracle_info.va, op->oracle_info.mem_size) ? 1 : 0;
+      }
+      dcache_3c_record_access((uint64_t)line_addr, is_hit, sb_hit, /*insert_succeeded=*/1);
     }
 
     op->oracle_info.dcmiss = FALSE;
@@ -748,6 +814,20 @@ static inline Dcache_Data* dcache_fill_get_cacheline(Mem_Req* req) {
    */
   Flag repl_line_valid;
   data = (Dcache_Data*)get_next_repl_line(&dc->dcache, dc->proc_id, req->addr, &repl_line_addr, &repl_line_valid);
+
+  /* CSE220 Lab3: snapshot of the line that's about to be evicted from the
+   * dcache so we can push it into the victim cache after the new fill
+   * completes.  We only push *clean* victims; a dirty victim still gets
+   * written back via the normal write-back path below. */
+  Flag       victim_install_pending = FALSE;
+  Addr       victim_pending_addr    = 0;
+  Dcache_Data victim_pending_data;
+  if (DCACHE_VICTIM_CACHE_ENABLE && repl_line_valid && !data->dirty) {
+    victim_pending_addr     = repl_line_addr;
+    victim_pending_data     = *data;
+    victim_install_pending  = TRUE;
+  }
+
   if (repl_line_valid && data->dirty) {
     /* need to do a write-back */
     uns repl_proc_id = get_proc_id_from_cmp_addr(repl_line_addr);
@@ -772,6 +852,12 @@ static inline Dcache_Data* dcache_fill_get_cacheline(Mem_Req* req) {
   ASSERT(dc->proc_id, req->emitted_cycle);
   ASSERT(dc->proc_id, cycle_count >= req->emitted_cycle);
   ASSERT(dc->proc_id, ((int)req->mlc_hit + (int)req->l1_hit) < 2);
+
+  /* CSE220 Lab3: now that the new line is installed in the dcache, copy the
+   * old (evicted) line into the victim cache. */
+  if (victim_install_pending) {
+    dcache_victim_install(victim_pending_addr, &victim_pending_data);
+  }
 
   STAT_EVENT(dc->proc_id, DCACHE_FILL);
   INC_STAT_EVENT(dc->proc_id, DATA_LD_CYCLES_ONPATH + req->off_path, cycle_count - req->emitted_cycle);
@@ -865,4 +951,87 @@ static inline void dcache_fill_process_cacheline(Mem_Req* req, Dcache_Data* data
 
   ASSERT(dc->proc_id, data->read_count[0] || data->read_count[1] || data->write_count[0] || data->write_count[1] ||
                           req->off_path || data->prefetch || data->HW_prefetch);
+}
+
+/**************************************************************************************/
+/* CSE220 Lab3: Victim cache helpers.
+ *
+ * Operation summary (Jouppi 1990):
+ *   - On a dcache miss that hits the victim cache, swap the lines: install
+ *     the victim line into the dcache (evicting whatever the dcache replacement
+ *     policy picks) and place the just-evicted dcache line into the victim
+ *     cache.  The original miss is now satisfied as a regular dcache hit.
+ *   - On a dcache fill that displaces a valid (non-dirty) line, push the
+ *     displaced line into the victim cache.
+ *
+ * Implementation notes:
+ *   - The victim cache is a single-set, fully-associative LRU cache sized
+ *     by --dcache_victim_cache_size (5 lines by default per Jouppi's upper
+ *     bound for direct-mapped first level caches).
+ *   - We store a copy of Dcache_Data (metadata: dirty, prefetch, counters)
+ *     so a swap fully restores cache-line state.
+ *   - We avoid sending victim-line writebacks here; dirty lines fall through
+ *     to the existing writeback path in dcache_fill_get_cacheline so we
+ *     never have to issue an MSHR/wb on a swap path.
+ */
+
+static inline Flag dcache_victim_swap(Op* op, Addr line_addr, Dcache_Data** out_line) {
+  Addr        vc_line_addr;
+  Dcache_Data* vc_hit = (Dcache_Data*)cache_access(&dc->victim_cache, line_addr, &vc_line_addr, FALSE);
+  if (!vc_hit)
+    return FALSE;
+
+  /* Snapshot victim cache hit data, then invalidate the victim entry. */
+  Dcache_Data vc_data = *vc_hit;
+  Addr vc_inv_addr;
+  cache_invalidate(&dc->victim_cache, line_addr, &vc_inv_addr);
+
+  /* Pick a victim from the dcache (the line that the new install will
+   * replace).  If it's dirty, fall back to a regular miss so the existing
+   * writeback path can handle it. */
+  Addr  dc_repl_addr;
+  Flag  dc_repl_valid;
+  Dcache_Data* dc_repl = (Dcache_Data*)get_next_repl_line(&dc->dcache, dc->proc_id, line_addr, &dc_repl_addr,
+                                                          &dc_repl_valid);
+  if (dc_repl_valid && dc_repl->dirty) {
+    /* Restore the victim entry we just invalidated and bail out so the
+     * miss path below issues the normal demand fill / writeback. */
+    Addr restore_line_addr, restore_repl_addr;
+    Dcache_Data* restored = (Dcache_Data*)cache_insert(&dc->victim_cache, dc->proc_id, line_addr,
+                                                       &restore_line_addr, &restore_repl_addr);
+    *restored = vc_data;
+    return FALSE;
+  }
+
+  /* Capture the line being evicted from the dcache (if any) before we
+   * overwrite it; we'll push it into the victim cache below. */
+  Flag       evicted_present = dc_repl_valid;
+  Addr       evicted_addr    = dc_repl_addr;
+  Dcache_Data evicted_data;
+  if (evicted_present)
+    evicted_data = *dc_repl;
+
+  /* Install the victim line into the dcache. */
+  Addr        new_line_addr, new_repl_addr;
+  Dcache_Data* new_line = (Dcache_Data*)cache_insert(&dc->dcache, dc->proc_id, line_addr, &new_line_addr,
+                                                     &new_repl_addr);
+  ASSERT(dc->proc_id, new_line);
+  *new_line = vc_data;
+
+  /* Push the evicted dcache line into the victim cache. */
+  if (evicted_present)
+    dcache_victim_install(evicted_addr, &evicted_data);
+
+  if (out_line)
+    *out_line = new_line;
+  return TRUE;
+}
+
+static inline void dcache_victim_install(Addr evicted_line_addr, Dcache_Data* evicted_data) {
+  Addr ins_line_addr, ins_repl_addr;
+  Dcache_Data* slot = (Dcache_Data*)cache_insert(&dc->victim_cache, dc->proc_id, evicted_line_addr,
+                                                 &ins_line_addr, &ins_repl_addr);
+  ASSERT(dc->proc_id, slot);
+  *slot = *evicted_data;
+  STAT_EVENT(dc->proc_id, DCACHE_VICTIM_FILL);
 }

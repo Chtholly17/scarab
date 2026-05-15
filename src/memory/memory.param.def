@@ -154,6 +154,13 @@ DEF_PARAM(dcache_interleave_factor, DCACHE_INTERLEAVE_FACTOR, uns, uns, 4, )
 DEF_PARAM(dcache_repl, DCACHE_REPL, uns, uns, 0, )
 DEF_PARAM(dcache_repl_pref_thresh, DCACHE_REPL_PREF_THRESH, uns, uns, 1, )
 
+/* CSE220 Lab3: Victim cache (Jouppi 1990).  Small fully-associative cache
+ * filled with lines evicted from the L1 dcache.  On a dcache miss that hits
+ * the victim cache, the dcache line and victim line are swapped instead of
+ * issuing an L2/main-memory fill. */
+DEF_PARAM(dcache_victim_cache_enable, DCACHE_VICTIM_CACHE_ENABLE, Flag, Flag, FALSE, )
+DEF_PARAM(dcache_victim_cache_size,   DCACHE_VICTIM_CACHE_SIZE,   uns,  uns,  5,     )
+
 DEF_PARAM(mem_ooo_stores, MEM_OOO_STORES, Flag, Flag, TRUE, )
 DEF_PARAM(mem_obey_store_dep, MEM_OBEY_STORE_DEP, Flag, Flag, TRUE, )
 

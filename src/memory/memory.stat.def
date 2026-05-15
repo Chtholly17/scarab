@@ -226,6 +226,11 @@ DEF_STAT(  DCACHE_MISS_ST_OFFPATH	   , DIST  , NO_RATIO  )
 
 DEF_STAT(  DCACHE_MISS_WAITMEM             , COUNT , NO_RATIO  ) // DCACHE could not insert request into L2
 
+/* CSE220 Lab3: Victim cache stats. */
+DEF_STAT(  DCACHE_VICTIM_HIT               , COUNT , NO_RATIO  ) // dcache miss but victim cache hit (swap)
+DEF_STAT(  DCACHE_VICTIM_MISS              , COUNT , NO_RATIO  ) // dcache miss and victim cache miss
+DEF_STAT(  DCACHE_VICTIM_FILL              , COUNT , NO_RATIO  ) // line evicted from dcache inserted into victim cache
+
 //Page mode row buffer hit or miss
 DEF_STAT(  MEM_REQ_ROW_BUFFER_HITS	       , DIST  , NO_RATIO  )
 DEF_STAT(  MEM_REQ_ROW_BUFFER_MISSES	   , COUNT , NO_RATIO  )  

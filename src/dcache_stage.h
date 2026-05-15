@@ -49,6 +49,7 @@ typedef struct Dcache_Stage_struct {
   Cache dcache;      /* the data cache */
   Ports* ports;      /* read and write ports to the data cache (per bank) */
   Cache pref_dcache; /* prefetcher cache for data cache */
+  Cache victim_cache; /* CSE220 Lab3: small fully-associative victim cache */
 
   Counter idle_cycle; /* Cycle the cache will be idle */
   Flag mem_blocked;   /* Are memory request buffers (aka MSHRs) full? */
